@@ -1,0 +1,415 @@
+// ESP32 dual 4-pin PWM fan controller
+//  - Hand-built captive-portal AP for Wi-Fi credentials
+//  - Web UI: live RPM + speed slider per fan
+//  - OTA: browser upload (/update) and ArduinoOTA (pio -e ota)
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
+#include <Update.h>
+#include <ArduinoOTA.h>
+#include "esp_timer.h"
+#include "web_pages.h"
+
+#define FW_VERSION "1.0.0"
+
+// ---------------- Hardware (see PWM Pinout.txt) ----------------
+static const uint8_t NUM_FANS = 2;
+#if defined(CONFIG_IDF_TARGET_ESP32C3)          // ESP32-C3 Super Mini (env: c3)
+static const uint8_t PWM_PINS[NUM_FANS]  = {0, 3};
+static const uint8_t TACH_PINS[NUM_FANS] = {1, 4};
+static const uint8_t BOOT_BTN_PIN = 9;          // BOOT button; hold 5 s to wipe Wi-Fi settings
+#else                                           // ESP32 dev board (env: usb)
+static const uint8_t PWM_PINS[NUM_FANS]  = {33, 32};
+static const uint8_t TACH_PINS[NUM_FANS] = {5, 17};
+static const uint8_t BOOT_BTN_PIN = 0;          // BOOT button; hold 5 s to wipe Wi-Fi settings
+#endif
+
+static const uint32_t PWM_FREQ_HZ   = 25000;    // Intel 4-pin fan spec
+static const uint8_t  PWM_RES_BITS  = 10;
+static const uint32_t PWM_MAX       = (1u << PWM_RES_BITS) - 1;
+static const uint8_t  PULSES_PER_REV = 2;       // standard PC fans
+static const uint32_t TACH_MIN_US   = 1000;     // ignore edges closer than this (noise filter, ok up to ~30k RPM)
+
+// ---------------- Wi-Fi / portal ----------------
+static const char*    AP_PASSWORD        = "";  // open AP; set 8+ chars to secure it
+static const uint32_t STA_CONNECT_TIMEOUT = 20000;
+static const uint32_t AP_IDLE_RETRY_MS    = 180000;  // in AP mode w/ saved creds & no clients: reboot and retry
+static const byte     DNS_PORT = 53;
+
+WebServer   server(80);
+DNSServer   dns;
+Preferences prefs;
+
+bool     apMode = false;
+String   hostName = "fancontroller";
+String   apSsid;
+uint32_t restartAt = 0;
+uint32_t apIdleSince = 0;
+
+// ---------------- Fan state ----------------
+volatile uint32_t tachCount[NUM_FANS] = {0};
+volatile uint32_t tachLastUs[NUM_FANS] = {0};
+uint8_t  fanDuty[NUM_FANS] = {50, 50};          // percent
+uint32_t fanRpm[NUM_FANS]  = {0};
+uint32_t dutyDirtyAt = 0;                       // debounce NVS writes
+
+void IRAM_ATTR tachIsr(void* arg) {
+  uint32_t i = (uint32_t)arg;
+  uint32_t now = (uint32_t)esp_timer_get_time();
+  if (now - tachLastUs[i] >= TACH_MIN_US) {
+    tachLastUs[i] = now;
+    tachCount[i] = tachCount[i] + 1;
+  }
+}
+
+void applyDuty(uint8_t i) {
+  ledcWrite(PWM_PINS[i], (uint32_t)fanDuty[i] * PWM_MAX / 100);
+}
+
+void setupFans() {
+  prefs.begin("fan", false);  // read-write so the namespace is created on first boot
+  for (uint8_t i = 0; i < NUM_FANS; i++) {
+    char key[4] = {'d', char('0' + i), 0};
+    fanDuty[i] = constrain(prefs.getUChar(key, 50), 0, 100);
+  }
+  prefs.end();
+
+  for (uint8_t i = 0; i < NUM_FANS; i++) {
+    ledcAttach(PWM_PINS[i], PWM_FREQ_HZ, PWM_RES_BITS);
+    applyDuty(i);
+    pinMode(TACH_PINS[i], INPUT_PULLUP);  // tach is open-collector; external 10k to 3.3V recommended
+    attachInterruptArg(digitalPinToInterrupt(TACH_PINS[i]), tachIsr, (void*)(uint32_t)i, FALLING);
+  }
+}
+
+void updateRpm() {
+  static uint32_t lastMs = 0;
+  static uint32_t lastCount[NUM_FANS] = {0};
+  uint32_t now = millis();
+  uint32_t dt = now - lastMs;
+  if (dt < 1000) return;
+  lastMs = now;
+  for (uint8_t i = 0; i < NUM_FANS; i++) {
+    uint32_t c = tachCount[i];
+    uint32_t pulses = c - lastCount[i];
+    lastCount[i] = c;
+    uint32_t rpm = (uint64_t)pulses * 60000ULL / (PULSES_PER_REV * dt);
+    // light smoothing, but snap to 0 immediately when stopped
+    fanRpm[i] = (rpm == 0) ? 0 : (fanRpm[i] == 0 ? rpm : (fanRpm[i] + rpm) / 2);
+  }
+}
+
+void saveDutyIfDirty() {
+  if (dutyDirtyAt && millis() - dutyDirtyAt > 3000) {
+    dutyDirtyAt = 0;
+    prefs.begin("fan", false);
+    for (uint8_t i = 0; i < NUM_FANS; i++) {
+      char key[4] = {'d', char('0' + i), 0};
+      prefs.putUChar(key, fanDuty[i]);
+    }
+    prefs.end();
+  }
+}
+
+// ---------------- Helpers ----------------
+String jsonEscape(const String& s) {
+  String o;
+  o.reserve(s.length() + 4);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((uint8_t)c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+    else o += c;
+  }
+  return o;
+}
+
+String sanitizeHost(String h) {
+  h.toLowerCase();
+  String o;
+  for (char c : h) if (isalnum((unsigned char)c) || c == '-') o += c;
+  if (o.length() == 0) o = "fancontroller";
+  if (o.length() > 31) o = o.substring(0, 31);
+  return o;
+}
+
+void scheduleRestart(uint32_t ms) { restartAt = millis() + ms; if (!restartAt) restartAt = 1; }
+
+void sendJson(int code, const String& body) {
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(code, "application/json", body);
+}
+
+// ---------------- HTTP handlers ----------------
+void handleRoot() {
+  if (apMode) { server.sendHeader("Location", "/wifi"); server.send(302, "text/plain", ""); return; }
+  server.send_P(200, "text/html", PAGE_MAIN);
+}
+
+void handleStatus() {
+  String j = "{\"fans\":[";
+  for (uint8_t i = 0; i < NUM_FANS; i++) {
+    if (i) j += ',';
+    j += "{\"duty\":" + String(fanDuty[i]) + ",\"rpm\":" + String(fanRpm[i]) + "}";
+  }
+  j += "],\"version\":\"" FW_VERSION "\"";
+  j += ",\"host\":\"" + jsonEscape(hostName) + "\"";
+  j += ",\"ap\":" + String(apMode ? "true" : "false");
+  j += ",\"ssid\":\"" + jsonEscape(apMode ? apSsid : WiFi.SSID()) + "\"";
+  j += ",\"ip\":\"" + (apMode ? WiFi.softAPIP() : WiFi.localIP()).toString() + "\"";
+  j += ",\"rssi\":" + String(apMode ? 0 : WiFi.RSSI());
+  j += ",\"uptime\":" + String(millis() / 1000);
+  j += ",\"heap\":" + String(ESP.getFreeHeap());
+  j += "}";
+  sendJson(200, j);
+}
+
+void handleSetFan() {
+  if (!server.hasArg("id") || !server.hasArg("duty")) { sendJson(400, "{\"ok\":false}"); return; }
+  int id = server.arg("id").toInt();
+  int duty = server.arg("duty").toInt();
+  if (id < 0 || id >= NUM_FANS) { sendJson(400, "{\"ok\":false}"); return; }
+  fanDuty[id] = constrain(duty, 0, 100);
+  applyDuty(id);
+  dutyDirtyAt = millis();
+  sendJson(200, "{\"ok\":true}");
+}
+
+void handleScan() {
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_FAILED) {
+    WiFi.scanNetworks(true);
+    sendJson(200, "{\"scanning\":true}");
+    return;
+  }
+  if (n == WIFI_SCAN_RUNNING) { sendJson(200, "{\"scanning\":true}"); return; }
+
+  String j = "{\"scanning\":false,\"networks\":[";
+  bool first = true;
+  for (int i = 0; i < n; i++) {
+    String s = WiFi.SSID(i);
+    if (s.length() == 0) continue;
+    // skip duplicates (keep strongest — results are sorted by RSSI)
+    bool dup = false;
+    for (int k = 0; k < i; k++) if (WiFi.SSID(k) == s) { dup = true; break; }
+    if (dup) continue;
+    if (!first) j += ',';
+    first = false;
+    j += "{\"ssid\":\"" + jsonEscape(s) + "\",\"rssi\":" + String(WiFi.RSSI(i)) +
+         ",\"open\":" + String(WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "true" : "false") + "}";
+  }
+  j += "]}";
+  WiFi.scanDelete();
+  sendJson(200, j);
+}
+
+void handleWifiSave() {
+  String ssid = server.arg("ssid");
+  String pass = server.arg("pass");
+  String host = sanitizeHost(server.arg("host"));
+  if (ssid.length() == 0 || ssid.length() > 32 || pass.length() > 64 ||
+      (pass.length() > 0 && pass.length() < 8)) {
+    sendJson(400, "{\"ok\":false,\"err\":\"Invalid SSID or password (password must be empty or 8-64 chars)\"}");
+    return;
+  }
+  prefs.begin("wifi", false);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  prefs.putString("host", host);
+  prefs.end();
+  sendJson(200, "{\"ok\":true,\"host\":\"" + jsonEscape(host) + "\"}");
+  scheduleRestart(1500);
+}
+
+void handleWifiReset() {
+  prefs.begin("wifi", false);
+  prefs.clear();
+  prefs.end();
+  sendJson(200, "{\"ok\":true}");
+  scheduleRestart(1000);
+}
+
+void handleRestart() {
+  sendJson(200, "{\"ok\":true}");
+  scheduleRestart(500);
+}
+
+void handleUpdateDone() {
+  bool ok = !Update.hasError();
+  String body = ok ? "{\"ok\":true}" : "{\"ok\":false,\"err\":\"" + jsonEscape(Update.errorString()) + "\"}";
+  server.sendHeader("Connection", "close");
+  sendJson(ok ? 200 : 500, body);
+  if (ok) scheduleRestart(1000);
+}
+
+void handleUpdateUpload() {
+  HTTPUpload& up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    Serial.printf("OTA: receiving %s\n", up.filename.c_str());
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) Update.printError(Serial);
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (Update.isRunning() && Update.write(up.buf, up.currentSize) != up.currentSize) Update.printError(Serial);
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (Update.end(true)) Serial.printf("OTA: success, %u bytes\n", up.totalSize);
+    else Update.printError(Serial);
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    Update.abort();
+    Serial.println("OTA: aborted");
+  }
+}
+
+void handleNotFound() {
+  if (apMode) {  // captive portal: send every unknown URL to the setup page
+    server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/wifi");
+    server.send(302, "text/plain", "");
+    return;
+  }
+  server.send(404, "text/plain", "Not found");
+}
+
+void setupServer() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/control", HTTP_GET, []() { server.send_P(200, "text/html", PAGE_MAIN); });
+  server.on("/wifi", HTTP_GET, []() { server.send_P(200, "text/html", PAGE_WIFI); });
+  server.on("/update", HTTP_GET, []() { server.send_P(200, "text/html", PAGE_UPDATE); });
+  server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/fan", HTTP_POST, handleSetFan);
+  server.on("/api/scan", HTTP_GET, handleScan);
+  server.on("/api/wifi", HTTP_POST, handleWifiSave);
+  server.on("/api/wifi/reset", HTTP_POST, handleWifiReset);
+  server.on("/api/restart", HTTP_POST, handleRestart);
+  // OS captive-portal probes
+  for (const char* p : {"/generate_204", "/gen_204", "/hotspot-detect.html", "/connecttest.txt",
+                        "/ncsi.txt", "/fwlink", "/redirect", "/canonical.html", "/success.txt"}) {
+    server.on(p, []() { handleNotFound(); });
+  }
+  server.onNotFound(handleNotFound);
+  server.begin();
+}
+
+// ---------------- Wi-Fi ----------------
+void startAP() {
+  apMode = true;
+  uint64_t mac = ESP.getEfuseMac();  // bytes stored little-endian: byte 5 of MAC is bits 40-47
+  char buf[32];
+  snprintf(buf, sizeof buf, "FanController-%02X%02X", (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
+  apSsid = buf;
+
+  if (WiFi.getMode() != WIFI_OFF) WiFi.disconnect(true);
+  WiFi.mode(WIFI_AP_STA);  // STA side needed for scanning
+  WiFi.setTxPower(WIFI_POWER_15dBm);  // softer current spike on weak USB supplies
+  WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
+  WiFi.softAP(apSsid.c_str(), strlen(AP_PASSWORD) ? AP_PASSWORD : nullptr);
+  dns.setErrorReplyCode(DNSReplyCode::NoError);
+  dns.start(DNS_PORT, "*", WiFi.softAPIP());
+  WiFi.scanNetworks(true);
+  apIdleSince = millis();
+  Serial.printf("AP mode: join \"%s\" and open http://192.168.4.1\n", apSsid.c_str());
+}
+
+bool connectSTA(const String& ssid, const String& pass) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
+  WiFi.setHostname(hostName.c_str());
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  Serial.printf("Connecting to \"%s\"", ssid.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < STA_CONNECT_TIMEOUT) {
+    delay(250);
+    Serial.print('.');
+  }
+  Serial.println();
+  if (WiFi.status() != WL_CONNECTED) return false;
+  Serial.printf("Connected, IP %s  (http://%s.local)\n", WiFi.localIP().toString().c_str(), hostName.c_str());
+  return true;
+}
+
+void setupOTA() {
+  ArduinoOTA.setHostname(hostName.c_str());
+  ArduinoOTA.setMdnsEnabled(false);  // we run MDNS ourselves
+  ArduinoOTA.onStart([]() { Serial.println("ArduinoOTA start"); });
+  ArduinoOTA.onEnd([]() { Serial.println("ArduinoOTA done"); });
+  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("ArduinoOTA error %u\n", e); });
+  ArduinoOTA.begin();
+}
+
+void checkResetButton() {
+  static uint32_t pressedAt = 0;
+  if (digitalRead(BOOT_BTN_PIN) == LOW) {
+    if (!pressedAt) pressedAt = millis();
+    else if (millis() - pressedAt > 5000) {
+      Serial.println("BOOT held 5 s: clearing Wi-Fi settings");
+      prefs.begin("wifi", false);
+      prefs.clear();
+      prefs.end();
+      delay(200);
+      ESP.restart();
+    }
+  } else {
+    pressedAt = 0;
+  }
+}
+
+// ---------------- Arduino ----------------
+void setup() {
+  Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+  // native USB (C3) re-enumerates on reset: give the PC up to 2 s to reconnect so the boot log isn't lost
+  for (uint32_t t0 = millis(); !Serial && millis() - t0 < 2000;) delay(10);
+#endif
+  delay(100);
+  Serial.printf("\nFan Controller v%s\n", FW_VERSION);
+  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+
+  setupFans();
+  delay(300);  // let supply settle (fans spinning up) before the radio starts
+
+  prefs.begin("wifi", false);
+  String ssid = prefs.isKey("ssid") ? prefs.getString("ssid") : "";
+  String pass = prefs.isKey("pass") ? prefs.getString("pass") : "";
+  hostName = sanitizeHost(prefs.isKey("host") ? prefs.getString("host") : "fancontroller");
+  prefs.end();
+
+  if (ssid.length() == 0 || !connectSTA(ssid, pass)) startAP();
+
+  if (MDNS.begin(hostName.c_str())) {
+    MDNS.addService("http", "tcp", 80);
+    MDNS.enableArduino(3232, false);  // so `pio -e ota` / Arduino IDE can find it
+  }
+  setupServer();
+  setupOTA();
+}
+
+void loop() {
+  if (apMode) dns.processNextRequest();
+  server.handleClient();
+  ArduinoOTA.handle();
+  updateRpm();
+  saveDutyIfDirty();
+  checkResetButton();
+
+  if (apMode) {
+    // If creds are saved but the router was just unreachable (e.g. power outage), retry periodically.
+    if (WiFi.softAPgetStationNum() > 0) apIdleSince = millis();
+    else if (millis() - apIdleSince > AP_IDLE_RETRY_MS) {
+      prefs.begin("wifi", false);
+      bool haveCreds = prefs.isKey("ssid");
+      prefs.end();
+      if (haveCreds) { Serial.println("AP idle, retrying saved Wi-Fi"); ESP.restart(); }
+      apIdleSince = millis();
+    }
+  }
+
+  if (restartAt && (int32_t)(millis() - restartAt) >= 0) {
+    if (dutyDirtyAt) { dutyDirtyAt = 1; saveDutyIfDirty(); }
+    delay(100);
+    ESP.restart();
+  }
+  delay(2);
+}
