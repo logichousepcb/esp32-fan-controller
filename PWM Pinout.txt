@@ -10,5 +10,6 @@ GPIO 1  (Tach)       →  Fan 1 White (Tach)
 GPIO 3  (PWM)        →  Fan 2 Blue (PWM)
 GPIO 4  (Tach)       →  Fan 2 White (Tach)
 GPIO 9               =  BOOT button (hold 5 s to wipe Wi-Fi settings)
+GPIO 10              =  Wi-Fi switch to GND (closed = Wi-Fi off, USB only)
 
 Tach pull-ups: 10k from each tach line to 3.3V. Fan 12V supply GND must join ESP GND.

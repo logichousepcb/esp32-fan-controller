@@ -12,7 +12,8 @@ ESP32-C3 Super Mini (`pio run -e c3 -t upload`):
 | 1   | GPIO 0    | GPIO 1       |
 | 2   | GPIO 3    | GPIO 4       |
 
-On the C3 the Wi-Fi reset button is BOOT (GPIO 9).
+On the C3 the Wi-Fi reset button is BOOT (GPIO 9). A switch from **GPIO 10 to GND** turns Wi-Fi off
+(USB-only mode, see [USB.md](USB.md#6-wi-fi-switch-usb-only-mode)).
 
 PWM is 25 kHz (Intel 4-pin spec), 0–100 %. Tach uses 2 pulses/rev. The tach pins have the internal pull-up enabled. For clean readings, add a **10 kΩ pull-up from each tach line to 3.3 V** (not 5 V/12 V). Fan GND must be common with ESP32 GND.
 
@@ -32,9 +33,19 @@ To forget Wi-Fi, use **Wi-Fi → Forget Wi-Fi** in the UI, or hold the **BOOT** 
 - `/update` is the OTA firmware upload.
 - API: `GET /api/status`, `POST /api/fan` (`id=0|1&duty=0..100`).
 
+## USB control
+Read RPM and set fan speeds over USB from Linux, with the `tools/fanctl.py` command-line tool or
+your own code (one text command per line, one JSON line back):
+```
+fanctl status
+fanctl set all 60
+```
+Setup, the full command list and the details are in [USB.md](USB.md).
+
 ## Building / flashing
 ```
-pio run -e usb -t upload      # USB (COM20)
+pio run -e usb -t upload      # ESP32 dev board over USB (COM12)
+pio run -e c3 -t upload       # ESP32-C3 Super Mini over USB
 pio run -e ota -t upload      # over Wi-Fi via ArduinoOTA (fancontroller.local)
 pio device monitor -e usb
 ```

@@ -1,0 +1,13 @@
+# ESP32 fan controller: stable name /dev/fancontroller, usable by the dialout group,
+# and kept away from ModemManager (it would probe the port with AT commands).
+#
+# Install:  sudo cp 99-fancontroller.rules /etc/udev/rules.d/
+#           sudo udevadm control --reload && sudo udevadm trigger
+#
+# 303a:1001 is the native USB of every ESP32-C3/S3, so if another one is plugged into the same
+# machine, pin this rule to your board by adding its serial (the MAC address), for example:
+#   ATTRS{serial}=="1C:DB:D4:C6:4C:0C",
+# Find it with:  udevadm info -a -n /dev/ttyACM0 | grep serial
+
+# ESP32-C3 Super Mini (native USB)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", SYMLINK+="fancontroller", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"
